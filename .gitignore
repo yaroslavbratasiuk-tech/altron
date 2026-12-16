@@ -1,0 +1,9 @@
+.venv/
+*.venv/
+__pycache__/
+*.pyc
+*.pyo
+.env
+*.env.local
+*.env.*.local
+/.venv/lib/python*/site-packages/*.dist-info/
