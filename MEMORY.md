@@ -1,0 +1,4 @@
+- [Альтрон: первая версия голосового помощника](altron.py) — Python voice assistant for macOS using faster-whisper and OpenAI-compatible API
+- [README.md] — Instructions for installation and usage
+- [CLAUDE.md] — Project description and launch commands
+- [.gitignore] — Standard Python/virtual environment ignore patterns

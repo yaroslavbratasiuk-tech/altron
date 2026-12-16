@@ -2,22 +2,11 @@
 
 ## Описание
 
-Голосовой помощник "Альтрон" для macOS, написанный на Python. Работает в терминале: нажимаете Enter — он слушает микрофон, распознает речь локально и отвечает через FreeLLMAPI.
+Голосовой помощник "Альтрон" для macOS. Работает в терминале: нажимаете Enter, говорит до паузы, распознает речь через faster-whisper, читает настройки FreeLLMAPI из Claude Code (~/.claude/settings.json) и общается в стиле Джарвиса.
 
 ## Команды запуска
 
 ```bash
-# Активировать виртуальное окружение
-source .venv/bin/activate
-
-# Запустить помощника
-python3 altron.py
+source /Users/yaroslavbratasiuk/projects/altron/.venv/bin/activate
+python3 /Users/yaroslavbratasiuk/projects/altron/altron.py
 ```
-
-## Команды внутри помощника
-
-- Нажмите Enter — начать запись
-- Говорите команду
-- "стоп" или "выход" — выход
-- "который час" — время
-- "открой <название>" — открыть приложение/сайт
