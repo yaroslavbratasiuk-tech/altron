@@ -389,7 +389,7 @@ def background_loop():
 
         # Check wake word
         if is_wake_word(text):
-            log_event("ПРОБУЖДЕНИЕ", fЗаняло {reaction_time:.2f} сек)
+            log_event("ПРОБУЖДЕНИЕ", f"Заняло {reaction_time:.2f} сек")
 
             # Check if command is included in the same phrase
             # Remove wake word from text
