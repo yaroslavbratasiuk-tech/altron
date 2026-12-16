@@ -2,11 +2,39 @@
 
 ## Описание
 
-Голосовой помощник "Альтрон" для macOS. Работает в терминале: нажимаете Enter, говорит до паузы, распознает речь через faster-whisper, читает настройки FreeLLMAPI из Claude Code (~/.claude/settings.json) и общается в стиле Джарвиса.
+Голосовой помощник "Альтрон" для macOS с фоновым режимом и пробуждением по имени "Альтрон".
 
-## Команды запуска
+## Режимы запуска
 
+### Фоновый режим (по умолчании)
 ```bash
-source /Users/yaroslavbratasiuk/projects/altron/.venv/bin/activate
 python3 /Users/yaroslavbratasiuk/projects/altron/altron.py
 ```
+Запускает фоновый режим: Альтрон слушает microphone и ждет имя "Альтрон".
+
+### Терминал-режим (Enter-based)
+```bash
+python3 /Users/yaroslavbratasiuk/projects/altron/altron.py --terminal
+```
+Запускает режим Терминала: нажимаете Enter, записываете фразу.
+
+## Установка автозапуска
+
+```bash
+bash /Users/yaroslavbratasiuk/projects/altron/install.sh
+```
+
+## Команды
+
+- `Альтрон, который час` — время
+- `Альтрон, открой <сайт>` — открыть
+- `Альтрон, спи` — пауза
+- `Альтрон, проснусь` — проснуться
+- `Альтрон, выключись` — выключить
+
+## Структура
+
+- `altron.py` — основной скрипт
+- `install.sh` — установить автозапуск
+- `uninstall.sh` — удалить автозапуск
+- `~/.claude/settings.json` — ключи FreeLLMAPI
