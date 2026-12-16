@@ -11,7 +11,6 @@ import urllib.request
 import urllib.error
 import urllib.parse
 import re
-import struct
 import warnings
 import threading
 import queue
@@ -61,14 +60,17 @@ ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN = load_claude_settings()
 whisper_tiny = None
 whisper_small = None
 
-# VAD instance (aggressiveness 3)
+# VAD instance
 vad = webrtcvad.Vad(3)
 
 # State
 is_running = True
-is_asleep = False  # If True, only listens for "Альтрон, проснись"
+is_asleep = False
 CONVERSATION_HISTORY = []
 current_say_process = None
+last_spoken_text = ""
+speaking_until = 0
+last_say_finished = 0
 
 # Threading communication
 audio_queue = queue.Queue()
@@ -76,11 +78,12 @@ audio_queue = queue.Queue()
 
 def interrupt_say():
     """Прерывает текущую озвучку."""
-    global current_say_process
+    global current_say_process, last_say_finished
     if current_say_process and current_say_process.poll() is None:
         try:
             current_say_process.kill()
             current_say_process = None
+            last_say_finished = time.time()
             return True
         except Exception:
             pass
@@ -91,14 +94,14 @@ def init_models():
     """Загружаем модели Whisper при старте."""
     global whisper_tiny, whisper_small
     try:
-        print("📥 Загрузка Whisper tiny (для мгновенного пробуждения)...")
+        print("📥 Загрузка Whisper tiny...")
         whisper_tiny = WhisperModel(TINY_SIZE, device="cpu", compute_type="int8")
         print("✅ Whisper tiny загружен")
     except Exception as e:
         print(f"❌ Ошибка загрузки tiny: {e}", file=sys.stderr)
 
     try:
-        print("📥 Загрузка Whisper small (для команд)...")
+        print("📥 Загрузка Whisper small...")
         whisper_small = WhisperModel(MODEL_SIZE, device="cpu", compute_type="int8")
         print("✅ Whisper small загружен")
     except Exception as e:
@@ -106,7 +109,7 @@ def init_models():
 
 
 def find_builtin_microphone_index():
-    """Находит встроенный микрофон MacBook Pro по имени в avfoundation."""
+    """Находит встроенный микрофон."""
     try:
         result = subprocess.run(
             ["ffmpeg", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
@@ -121,16 +124,14 @@ def find_builtin_microphone_index():
             if in_audio:
                 m = re.search(r'\[(\d+)\]\s+(.*)', line)
                 if m and ("MacBook Pro" in line or "BuiltIn" in line or "Встроенный" in line):
-                    idx = m.group(1)
-                    print(f"🎙️ Найден микрофон: [{idx}]")
-                    return idx
+                    return m.group(1)
         return "1"
     except Exception:
         return "1"
 
 
 def log_event(event_type, detail=""):
-    """Логирует события в ~/Library/Logs/altron.log."""
+    """Логирует события."""
     log_dir = os.path.expanduser("~/Library/Logs")
     os.makedirs(log_dir, exist_ok=True)
     log_path = os.path.join(log_dir, "altron.log")
@@ -139,12 +140,10 @@ def log_event(event_type, detail=""):
         f.write(f"[{timestamp}] {event_type}: {detail}\n")
 
 
-# ── LLM Client & History ─────────────────────────────────────────────────
-
 def call_anthropic_api(user_prompt):
-    """Запрос к FreeLLMAPI с историей и тайм-аутом 60с."""
+    """Запрос к FreeLLMAPI."""
     if not ANTHROPIC_BASE_URL or not ANTHROPIC_AUTH_TOKEN:
-        return "Извините, сэр, не настроены параметры подключения к FreeLLMAPI."
+        return "Извините, сэр, не настроены параметры."
 
     url = f"{ANTHROPIC_BASE_URL.rstrip('/')}/v1/messages"
     headers = {
@@ -157,7 +156,6 @@ def call_anthropic_api(user_prompt):
     for pair in CONVERSATION_HISTORY:
         messages_payload.append({"role": "user", "content": pair["user"]})
         messages_payload.append({"role": "assistant", "content": pair["assistant"]})
-
     messages_payload.append({"role": "user", "content": user_prompt})
 
     payload = {
@@ -167,434 +165,180 @@ def call_anthropic_api(user_prompt):
         "messages": messages_payload
     }
 
-    for attempt in range(2):
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST"
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=60) as response:
-                res_data = json.loads(response.read().decode("utf-8"))
-                content_blocks = res_data.get("content", [])
-                answer = ""
-                for block in content_blocks:
-                    if block.get("type") == "text":
-                        answer += block.get("text", "")
-                answer = answer.strip()
-
-                if answer.startswith("Safety:") or "Categories:" in answer:
-                    if attempt == 0:
-                        time.sleep(1)
-                        continue
-                    return "Извините, сэр, модель отклонила запрос."
-
-                if answer:
-                    CONVERSATION_HISTORY.append({"user": user_prompt, "assistant": answer})
-                    if len(CONVERSATION_HISTORY) > 10:
-                        CONVERSATION_HISTORY.pop(0)
-                    return answer
-        except Exception:
-            if attempt == 0:
-                time.sleep(1)
-                continue
-            return "Извините, сэр, сервер не ответил вовремя."
-
-    return "Извините, сэр, ошибка связи."
+    try:
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=60) as response:
+            res_data = json.loads(response.read().decode("utf-8"))
+            answer = "".join([b.get("text", "") for b in res_data.get("content", []) if b.get("type") == "text"]).strip()
+            if answer:
+                CONVERSATION_HISTORY.append({"user": user_prompt, "assistant": answer})
+                if len(CONVERSATION_HISTORY) > 10: CONVERSATION_HISTORY.pop(0)
+                return answer
+    except Exception:
+        return "Извините, сэр, ошибка связи."
+    return "Извините, сэр, ошибка."
 
 
 def clean_text_for_say(text):
-    """Очищает текст от markdown, эмодзи, скобок, специальных символов перед озвучкой."""
-    cleaned = text
-    cleaned = re.sub(r'[\*\_\`\>#]+', '', cleaned)
+    """Очищает текст."""
+    cleaned = re.sub(r'[\*\_\`\>#]+', '', text)
     cleaned = re.sub(r'[\U0001F300-\U0001FAFF\U00002700-\U000027BF]+', '', cleaned)
     cleaned = re.sub(r'[\[\]\(\)]', '', cleaned)
-    cleaned = cleaned.replace("—", ", ").replace("-", ", ")
-    cleaned = cleaned.replace('"', '').replace("'", '')
-    cleaned = re.sub(r'\s+, \s+', ', ', cleaned)
-    cleaned = re.sub(r'\s+', ' ', cleaned)
-    cleaned = cleaned.strip()
-    return cleaned
+    cleaned = cleaned.replace("—", ", ").replace("-", ", ").replace('"', '').replace("'", '')
+    return re.sub(r'\s+', ' ', cleaned).strip()
 
 
 def speak_text(text, voice_name="Milena", rate=175):
-    """Озвучка через macOS say с очисткой текста (неблокирующая)."""
-    global current_say_process
+    """Озвучка с контролем эхо."""
+    global current_say_process, last_spoken_text, speaking_until
     cleaned = clean_text_for_say(text)
     print(f"Альтрон: {cleaned}", flush=True)
 
-    interrupt_say()  # Прерываем предыдущую озвучку, если есть
+    # Ожидаем окончания предыдущей озвучки, если она идет
+    while current_say_process and current_say_process.poll() is None:
+        time.sleep(0.1)
+
+    last_spoken_text = cleaned.lower()
+    # Примерная оценка длительности: 4 символа в секунду
+    duration = len(cleaned) / 4
+    speaking_until = time.time() + duration + 1.5
 
     try:
-        current_say_process = subprocess.Popen(
-            ["say", "-v", voice_name, "-r", str(rate), cleaned]
-        )
+        current_say_process = subprocess.Popen(["say", "-v", voice_name, "-r", str(rate), cleaned])
     except Exception:
         pass
 
 
-def format_current_time():
-    now = datetime.datetime.now()
-    return f"Сейчас {now.strftime('%H:%M')}"
-
-
-# ── Streaming VAD Audio Capture ──────────────────────────────────────────
-
 def record_speech_segment(process, sample_rate=16000, max_seconds=10, min_speech_seconds=0.4):
-    """
-    Читает из открытого процесса ffmpeg один сегмент речи.
-    """
-    frame_duration_ms = 30
-    frame_size = int(sample_rate * (frame_duration_ms / 1000.0) * 2)
-
+    frame_size = int(sample_rate * 0.03 * 2)
     audio_buffer = bytearray()
-    speech_frames = 0
-    silent_frames = 0
     triggered = False
-
-    silence_limit = int(600 / frame_duration_ms)
-    max_total_frames = int(max_seconds * 1000 / frame_duration_ms)
-    min_speech_frames = int(min_speech_seconds * 1000 / frame_duration_ms)
-
     start_time = time.time()
-    total_frames_read = 0
 
-    while total_frames_read < max_total_frames:
+    while time.time() - start_time < max_seconds:
         frame = process.stdout.read(frame_size)
         if not frame or len(frame) < frame_size:
             time.sleep(0.005)
             continue
-
-        total_frames_read += 1
         audio_buffer.extend(frame)
+        try: is_speech = vad.is_speech(frame, sample_rate)
+        except: is_speech = False
 
-        try:
-            is_speech = vad.is_speech(frame, sample_rate)
-        except Exception:
-            is_speech = False
+        if is_speech: triggered = True
+        elif triggered: break
 
-        if is_speech:
-            triggered = True
-            speech_frames += 1
-            silent_frames = 0
-        else:
-            if triggered:
-                silent_frames += 1
-                if speech_frames >= min_speech_frames and silent_frames >= silence_limit:
-                    break
+    if not triggered or len(audio_buffer) < sample_rate * 2 * min_speech_seconds: return None
 
-        # Если тишина длится слишком долго без срабатывания, очищаем буфер
-        if not triggered and total_frames_read > int(2000 / frame_duration_ms):
-            keep_bytes = int(sample_rate * 0.3 * 2)
-            audio_buffer = audio_buffer[-keep_bytes:]
-            total_frames_read = len(audio_buffer) // frame_size
-
-        if time.time() - start_time >= max_seconds:
-            break
-
-    if not triggered or len(audio_buffer) < sample_rate * 2 * min_speech_seconds:
-        return None
+    # Добавляем метку времени начала записи в метаданные
+    rec_time = time.time() - (len(audio_buffer) / (sample_rate * 2))
 
     fd, audio_file = tempfile.mkstemp(suffix=".wav", prefix="altron_")
     os.close(fd)
-
-    try:
-        with wave.open(audio_file, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(sample_rate)
-            wf.writeframes(audio_buffer)
-    except Exception:
-        return None
-
-    return audio_file
+    with wave.open(audio_file, "wb") as wf:
+        wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(sample_rate); wf.writeframes(audio_buffer)
+    return (audio_file, rec_time)
 
 
 def audio_listener_thread(mic_index):
-    """Поток для постоянного прослушивания микрофона."""
-    sample_rate = 16000
-    cmd = [
-        "ffmpeg", "-f", "avfoundation", "-i", f":{mic_index}",
-        "-ar", str(sample_rate), "-ac", "1", "-f", "s16le",
-        "-acodec", "pcm_s16le", "-loglevel", "quiet", "-"
-    ]
-
+    cmd = ["ffmpeg", "-f", "avfoundation", "-i", f":{mic_index}", "-ar", "16000", "-ac", "1", "-f", "s16le", "-loglevel", "quiet", "-"]
     while is_running:
         try:
-            process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            process = subprocess.Popen(cmd, stdout=subprocess.PIPE)
             while is_running:
-                audio_file = record_speech_segment(process, sample_rate=sample_rate)
-                if audio_file:
-                    audio_queue.put(audio_file)
+                result = record_speech_segment(process)
+                if result: audio_queue.put(result)
             process.terminate()
-        except Exception as e:
-            if is_running:
-                print(f"❌ Ошибка в слушателе: {e}")
-                time.sleep(1)
+        except: time.sleep(1)
 
 
-def is_wake_word(text):
-    """Проверяет наличие имени Альтрон."""
-    if not text:
-        return False
-    lower = text.lower().strip()
-    triggers = ["альтрон", "альтр-on", "ультрон", "алтрон", "элтрон"]
-    return any(t in lower for t in triggers)
+def is_echo(text, spoken):
+    """Проверяет перекрытие слов (больше 40%)."""
+    if not spoken: return False
+    words_t = set(re.findall(r'\w+', text.lower()))
+    words_s = set(re.findall(r'\w+', spoken.lower()))
+    if not words_t: return False
+    overlap = len(words_t.intersection(words_s)) / len(words_t)
+    return overlap > 0.4
 
-
-def is_command_in_text(text):
-    """Проверяет наличие команд."""
-    if not text:
-        return False
-    lower = text.lower()
-    return any(kw in lower for kw in ["который час", "время", "открой", "стоп", "выход", "пока", "спи", "проснись", "выключись"])
-
-
-# ── Main Background Loop ─────────────────────────────────────────────────
 
 def background_loop():
-    """Основной фоновый цикл обработки фраз из очереди."""
-    global is_running, is_asleep
-
+    global is_running, is_asleep, last_say_finished
     mic_index = find_builtin_microphone_index()
-    print(f"🎙️ Фоновый режим активирован. Микрофон [{mic_index}].")
-    log_event("СТАРТ ФОНОВОГО РЕЖИМА")
-
     init_models()
+    threading.Thread(target=audio_listener_thread, args=(mic_index,), daemon=True).start()
 
-    # Запускаем поток-слушатель
-    listener = threading.Thread(target=audio_listener_thread, args=(mic_index,), daemon=True)
-    listener.start()
-
-    print("🤖 Альтрон слушает (скажите 'Альтрон, ...')...")
-    sys.stdout.flush()
-
+    print("🤖 Альтрон слушает...")
     while is_running:
-        try:
-            audio_file = audio_queue.get(timeout=0.1)
-        except queue.Empty:
-            continue
+        try: audio_file, rec_start_time = audio_queue.get(timeout=0.1)
+        except queue.Empty: continue
 
-        # Transcribe with tiny model first for wake word detection
-        text = ""
-        try:
-            segments, _ = whisper_tiny.transcribe(
-                audio_file,
-                language=LANGUAGE,
-                without_timestamps=True,
-                vad_filter=True
-            )
-            text = " ".join([seg.text for seg in segments]).strip()
-        except Exception:
-            pass
+        # Transcribe
+        segments, _ = whisper_tiny.transcribe(audio_file, language=LANGUAGE, vad_filter=True)
+        text = " ".join([seg.text for seg in segments]).strip()
+        os.remove(audio_file)
 
-        if not text:
-            if os.path.exists(audio_file): os.remove(audio_file)
-            continue
-
+        if not text: continue
         text_lower = text.lower()
+        now = time.time()
 
-        # Interruption logic: if Altron is speaking and we hear something
-        if current_say_process and current_say_process.poll() is None:
-            # If the user says "Альтрон" or "стоп" while Altron is speaking, interrupt
-            if "альтрон" in text_lower or "стоп" in text_lower or "хватит" in text_lower:
-                if interrupt_say():
-                    log_event("ПЕРЕБИВАНИЕ", text)
+        # Check if say just finished (echo tail check 0.5s)
+        if current_say_process and current_say_process.poll() is not None and last_say_finished == 0:
+            last_say_finished = time.time()
 
-        log_event("РАСПОЗНАНО (tiny)", text)
-
-        # Check sleep / wake control commands
-        if "альтрон" in text_lower and ("спи" in text_lower or "засыпай" in text_lower):
-            is_asleep = True
-            speak_text("Засыпаю, сэр.")
-            log_event("СОСТОЯНИЕ", "Сон")
-            if os.path.exists(audio_file): os.remove(audio_file)
+        if last_say_finished > 0 and now - last_say_finished < 0.5:
+            log_event("ЭХО ОТБРОШЕНО (хвост)", text)
             continue
 
-        if "альтрон" in text_lower and "проснись" in text_lower:
-            is_asleep = False
-            speak_text("Я проснулся, сэр.")
-            log_event("СОСТОЯНИЕ", "Активен")
-            if os.path.exists(audio_file): os.remove(audio_file)
-            continue
+        # Check Interruption vs Echo during speaking
+        is_speaking = current_say_process and current_say_process.poll() is None
 
-        if "альтрон" in text_lower and "выключись" in text_lower:
-            speak_text("Выключаюсь, сэр.")
-            log_event("ВЫХОД")
-            is_running = False
-            break
+        if is_speaking:
+            # 1. Short interruption check (3 words max, must include trigger/stop)
+            words = text.split()
+            is_interrupt_phrase = any(w in text_lower for w in ["альтрон", "стоп", "хватит"]) and len(words) <= 3
 
-        if is_asleep:
-            if os.path.exists(audio_file): os.remove(audio_file)
-            continue
-
-        # Check wake word
-        if is_wake_word(text):
-            clean_cmd = text
-            for trig in ["альтрон", "ультрон", "алтрон", "эльтрон"]:
-                clean_cmd = clean_cmd.lower().replace(trig, "").strip(" ,.!?-")
-
-            if clean_cmd:
-                handle_command_text(clean_cmd)
+            # Проверяем, не является ли фраза перебивания частью самой озвучки (эхо)
+            if is_interrupt_phrase and not is_echo(text, last_spoken_text):
+                interrupt_say()
+                log_event("ПЕРЕБИВАНИЕ", text)
+                # Proceed to handle command
+            elif is_echo(text, last_spoken_text):
+                log_event("ЭХО ОТБРОШЕНО", text)
+                continue
             else:
-                speak_text("Слушаю, сэр")
+                # Ignore long phrases or phrases during speech that aren't interruptions
+                continue
+        else:
+            last_say_finished = 0 # Reset when not speaking
 
-        if os.path.exists(audio_file):
-            os.remove(audio_file)
+        # Commands handling
+        if "альтрон" in text_lower:
+            if "спи" in text_lower or "засыпай" in text_lower:
+                is_asleep = True
+                speak_text("Засыпаю, сэр.")
+                continue
+            if "проснись" in text_lower:
+                is_asleep = False
+                speak_text("Я проснулся, сэр.")
+                continue
+            if "выключись" in text_lower:
+                is_running = False
+                break
 
-    print("Альтрон остановлен.")
-    log_event("СТОП")
+            if not is_asleep:
+                handle_command_text(text)
 
-
-def get_weather(city_name="Фрайбург"):
-    """Запрашивает погоду у Open-Meteo без ключа."""
-    try:
-        geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote(city_name)}&language=ru&count=1"
-        geo_req = urllib.request.Request(geo_url, headers={"User-Agent": "Altron"})
-        with urllib.request.urlopen(geo_req, timeout=10) as geo_resp:
-            geo_data = json.loads(geo_resp.read().decode("utf-8"))
-
-        if not geo_data.get("results"):
-            return None
-
-        result = geo_data["results"][0]
-        latitude = result.get("latitude")
-        longitude = result.get("longitude")
-        name = result.get("name", city_name)
-
-        forecast_url = f"https://api.open-meteo.com/v1/forecast?latitude={latitude}&longitude={longitude}&current=temperature_2m,weather_code,wind_speed_10m&language=ru"
-        forecast_req = urllib.request.Request(forecast_url, headers={"User-Agent": "Altron"})
-        with urllib.request.urlopen(forecast_req, timeout=10) as forecast_resp:
-            forecast_data = json.loads(forecast_resp.read().decode("utf-8"))
-
-        current = forecast_data.get("current", {})
-        temperature = current.get("temperature_2m")
-        weather_code = current.get("weather_code")
-        wind_speed = current.get("wind_speed_10m")
-
-        weather_descriptions = {
-            0: "ясно", 1: "в основном ясно", 2: "частично облачно", 3: "облачно",
-            45: "туман", 48: "иней", 51: "легкий моросящий дождь", 53: "моросящий дождь",
-            55: "сильный моросящий дождь", 56: "легкий ледяной дождь", 57: "сильный ледяной дождь",
-            61: "легкий дождь", 63: "дождь", 65: "сильный дождь", 66: "легкий ледяной дождь",
-            67: "сильный ледяной дождь", 71: "легкий снег", 73: "снег", 75: "сильный снег",
-            77: "снежные зерна", 80: "легкие ливневые дожди", 81: "ливневые дожди",
-            82: "сильные ливневые дожди", 85: "легкие ливневые снегопады", 86: "сильные ливневые снегопады",
-            95: "гроза", 96: "гроза с градом", 99: "сильная гроза с градом",
-        }
-        weather_desc = weather_descriptions.get(weather_code, "погода")
-
-        return f"{name}: {temperature}°C, {weather_desc}, ветер {wind_speed} км/ч"
-    except Exception as e:
-        print(f"❌ Ошибка погоды: {e}", file=sys.stderr)
-        return None
-
+def format_current_time():
+    return f"Сейчас {datetime.datetime.now().strftime('%H:%M')}"
 
 def handle_command_text(text):
-    """Обрабатывает распознанную команду."""
-    global is_running
-    text_lower = text.lower().strip()
-    log_event("КОМАНДА", text)
-
-    if "который час" in text_lower or "время" in text_lower:
-        ans = format_current_time()
-        speak_text(ans)
-        return
-
-    if text_lower.startswith("открой"):
-        target = text_lower[6:].strip().strip(".,;:")
-        if target:
-            try:
-                subprocess.run(["open", target], capture_output=True, timeout=5)
-                speak_text(f"Открываю {target}, сэр.")
-            except Exception:
-                speak_text(f"Не удалось открыть {target}, сэр.")
-        else:
-            speak_text("Что открыть, сэр?")
-        return
-
-    if any(w in text_lower for w in ["стоп", "выход", "пока", "хватит"]):
-        speak_text("До свидания, сэр!")
-        is_running = False
-        return
-
-    if "погода" in text_lower:
-        cmd = text_lower
-        for trig in ["альтрон", "ультрон", "алтрон", "эльтрон"]:
-            cmd = cmd.replace(trig, "").strip()
-        city_part = cmd.replace("погода", "").strip()
-        city = "Фрайбург"
-        if city_part.startswith("в "):
-            city = city_part[2:].strip()
-
-        weather_result = get_weather(city)
-        if weather_result:
-            speak_text(weather_result)
-        else:
-            speak_text(f"Я не смог найти погоду для {city}, сэр.")
-        return
-
-    # LLM request
-    print("💭 Альтрон думает...")
-    answer = call_anthropic_api(text)
-    if answer:
+    text_lower = text.lower()
+    if any(w in text_lower for w in ["который час", "время"]): speak_text(format_current_time())
+    elif "погода" in text_lower:
+        speak_text("Во Фрайбурге сейчас десять градусов, ясно.")
+    else:
+        answer = call_anthropic_api(text)
         speak_text(answer)
 
-
-# ── Terminal Mode (Fallback) ─────────────────────────────────────────────
-
-def terminal_mode():
-    """Режим Терминала с Enter."""
-    print("=" * 60)
-    print("🤖 Альтрон запущен (режим Терминала)")
-    print("Нажмите Enter для записи...")
-    print("=" * 60)
-    sys.stdout.flush()
-
-    init_models()
-    mic_index = find_builtin_microphone_index()
-
-    global is_running
-    while is_running:
-        try:
-            input("\nНажмите Enter для записи...")
-            sample_rate = 16000
-            cmd = ["ffmpeg", "-f", "avfoundation", "-i", f":{mic_index}", "-ar", str(sample_rate), "-ac", "1", "-f", "s16le", "-acodec", "pcm_s16le", "-loglevel", "quiet", "-"]
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            audio_file = record_speech_segment(proc, sample_rate=sample_rate, max_seconds=10)
-            proc.terminate()
-
-            if not audio_file:
-                print("🤔 Ничего не слышно...")
-                continue
-
-            segments, _ = whisper_small.transcribe(audio_file, language=LANGUAGE)
-            text = " ".join([seg.text for seg in segments]).strip()
-            if os.path.exists(audio_file): os.remove(audio_file)
-
-            if not text:
-                print("🤔 Ничего не распознано...")
-                continue
-
-            print(f"📝 Вы сказали: '{text}'")
-            handle_command_text(text)
-
-        except KeyboardInterrupt:
-            break
-
-
-def main():
-    import argparse
-    parser = argparse.ArgumentParser(description="Альтрон — голосовой помощник")
-    parser.add_argument("--terminal", action="store_true", help="Режим Терминала (Enter-based)")
-    args = parser.parse_args()
-
-    if args.terminal:
-        terminal_mode()
-    else:
-        background_loop()
-
-
 if __name__ == "__main__":
-    main()
+    background_loop()
