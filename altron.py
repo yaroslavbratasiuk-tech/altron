@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Альтрон — голосовой помощник для macOS."""
+"""Альтрон — голосовой помощник для macOS (версия 3.0)."""
 
 import os
 import sys
@@ -10,6 +10,10 @@ import json
 import urllib.request
 import urllib.error
 import re
+import warnings
+
+# Suppress RuntimeWarning from faster_whisper / numpy
+warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 from faster_whisper import WhisperModel
 
@@ -24,9 +28,15 @@ SYSTEM_PROMPT = (
     "Ответ будут озвучивать, поэтому без списков, разметки и длинных абзацев — "
     "максимум 2-3 предложения."
 )
+WHISPER_INITIAL_PROMPT = "Альтрон, Ярослав, FreeLLMAPI, Джарвис, сэр"
 
-# Load settings from Claude Code settings.json if env vars are missing
+# Conversation history (last 10 pairs of user-assistant messages)
+CONVERSATION_HISTORY = []
+MAX_HISTORY_PAIRS = 10
+
+
 def load_claude_settings():
+    """Читает настройки из Claude Code settings.json если переменные не заданы."""
     base_url = os.environ.get("ANTHROPIC_BASE_URL")
     auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
 
@@ -59,84 +69,109 @@ def find_builtin_microphone_index():
             capture_output=True, text=True
         )
         output = result.stderr
-
-        # Parse audio devices section
         in_audio = False
         for line in output.splitlines():
             if "AVFoundation audio devices:" in line:
                 in_audio = True
                 continue
             if in_audio:
-                # Match line like: [1] Микрофон MacBook Pro  [uid:BuiltInMicrophoneDevice]
                 m = re.search(r'\[(\d+)\]\s+(.*)', line)
                 if m:
                     idx = m.group(1)
                     name = m.group(2)
-                    # Look for builtin microphone or fallback to any suitable mic
                     if "MacBook Pro" in name or "BuiltIn" in name or "Встроенный" in name:
                         print(f"🎙️ Найден микрофон: [{idx}] {name}")
                         return idx
-        # Fallback to index 1 or 0 if not found explicitly
         return "1"
-    except Exception as e:
-        print(f"⚠️ Ошибка поиска микрофона: {e}. Используем индекс 1.", file=sys.stderr)
+    except Exception:
         return "1"
 
 
-# ── LLM Client (Anthropic API via urllib) ──────────────────────────────────
+# ── LLM Client (Anthropic API with retry & history) ────────────────────────
 
-def call_anthropic_api(prompt):
-    """Делает запрос к FreeLLMAPI в формате Anthropic API."""
+def call_anthropic_api(user_prompt):
+    """Делает запрос к FreeLLMAPI с историей, таймаутом 60с и автоповтором."""
     if not ANTHROPIC_BASE_URL or not ANTHROPIC_AUTH_TOKEN:
         return "Извините, сэр, не настроены параметры подключения к FreeLLMAPI."
 
     url = f"{ANTHROPIC_BASE_URL.rstrip('/')}/v1/messages"
-
     headers = {
         "content-type": "application/json",
         "x-api-key": ANTHROPIC_AUTH_TOKEN,
         "anthropic-version": "2023-06-01"
     }
 
+    # Build messages array including conversation history
+    messages_payload = []
+    for pair in CONVERSATION_HISTORY:
+        messages_payload.append({"role": "user", "content": pair["user"]})
+        messages_payload.append({"role": "assistant", "content": pair["assistant"]})
+
+    messages_payload.append({"role": "user", "content": user_prompt})
+
     payload = {
         "model": "auto",
-        "max_tokens": 200,
+        "max_tokens": 250,
         "system": SYSTEM_PROMPT,
-        "messages": [
-            {"role": "user", "content": prompt}
-        ]
+        "messages": messages_payload
     }
 
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST"
-    )
+    # Retry up to 2 times (1 initial + 1 retry)
+    for attempt in range(2):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as response:
+                res_data = json.loads(response.read().decode("utf-8"))
+                content_blocks = res_data.get("content", [])
+                answer = ""
+                for block in content_blocks:
+                    if block.get("type") == "text":
+                        answer += block.get("text", "")
+                answer = answer.strip()
 
-    try:
-        with urllib.request.urlopen(req, timeout=15) as response:
-            res_data = json.loads(response.read().decode("utf-8"))
-            # Extract content from Anthropic messages response
-            content_blocks = res_data.get("content", [])
-            for block in content_blocks:
-                if block.get("type") == "text":
-                    return block.get("text", "").strip()
-            return "Извините, сэр, пустой ответ от нейросети."
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="ignore")
-        print(f"❌ Ошибка API ({e.code}): {err_body}", file=sys.stderr)
-        return f"Извините, сэр, ошибка связи с сервером ({e.code})."
-    except Exception as e:
-        print(f"❌ Ошибка запроса к FreeLLMAPI: {e}", file=sys.stderr)
-        return "Извините, сэр, не удалось связаться с мозгом."
+                # Check if response is a service refusal / safety warning
+                if answer.startswith("Safety:") or "Categories:" in answer:
+                    print(f"⚠️ Получен служебный отказ модели (попытка {attempt + 1}/2), повторяем...")
+                    if attempt == 0:
+                        time.sleep(1)
+                        continue
+                    else:
+                        return "Извините, сэр, модель отклонила запрос из-за фильтров безопасности."
+
+                if answer:
+                    # Save to history
+                    CONVERSATION_HISTORY.append({"user": user_prompt, "assistant": answer})
+                    if len(CONVERSATION_HISTORY) > MAX_HISTORY_PAIRS:
+                        CONVERSATION_HISTORY.pop(0)
+                    return answer
+
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            print(f"⚠️ Ошибка API ({e.code}) на попытке {attempt + 1}/2: {err_body}", file=sys.stderr)
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            return f"Извините, сэр, ошибка связи с сервером ({e.code})."
+        except Exception as e:
+            print(f"⚠️ Ошибка запроса (таймаут/связь) на попытке {attempt + 1}/2: {e}", file=sys.stderr)
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            return "Извините, сэр, сервер не ответил вовремя."
+
+    return "Извините, сэр, не удалось получить ответ от мозга."
 
 
 def test_connection():
-    """Делает тестовый запрос при старте."""
+    """Тестовый запрос при старте."""
     print("🔌 Проверка подключения к FreeLLMAPI...")
     if not ANTHROPIC_BASE_URL or not ANTHROPIC_AUTH_TOKEN:
-        print("❌ Ошибка: не найдены ANTHROPIC_BASE_URL или ANTHROPIC_AUTH_TOKEN.")
+        print("❌ Ошибка: не найдены ключи подключения.")
         return False
 
     url = f"{ANTHROPIC_BASE_URL.rstrip('/')}/v1/messages"
@@ -154,26 +189,25 @@ def test_connection():
         url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
     )
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             if resp.status == 200:
                 print("✅ Мозг подключён")
                 return True
     except Exception as e:
         print(f"⚠️ Мозг не ответил при проверке: {e}")
-        print("💡 Убедитесь, что FreeLLMAPI запущен.")
     return False
 
 
 # ── Text to Speech & Helpers ───────────────────────────────────────────────
 
 def format_current_time():
-    """Возвращает текущее время в человеческом формате."""
+    """Возвращает текущее время."""
     now = datetime.datetime.now()
     return f"Сейчас {now.strftime('%H:%M')}"
 
 
 def speak_text(text, voice_name="Milena", rate=175):
-    """Озвучивает текст через macOS say (скорость 175, голос Milena) и выводит в терминал."""
+    """Озвучивает текст через macOS say."""
     print(text)
     try:
         subprocess.run(
@@ -187,10 +221,22 @@ def speak_text(text, voice_name="Milena", rate=175):
             pass
 
 
+def is_repetition(text):
+    """Проверяет, состоит ли текст из повторов одного слова (например 'субтитры субтитры')."""
+    words = text.split()
+    if not words:
+        return True
+    # If all words are identical or nearly all words repeat the same single word
+    unique_words = set(w.lower().strip(".,?!:;") for w in words)
+    if len(unique_words) == 1 and len(words) >= 2:
+        return True
+    return False
+
+
 # ── Audio Recording with Silence Detection ─────────────────────────────────
 
 def record_audio(mic_index):
-    """Записывает звук с микрофона до паузы в речи (silencedetect) от 1 до 10 секунд."""
+    """Записывает звук до паузы (silencedetect) с минимумом 2 секунды и максимумом 10 секунд."""
     audio_file = "/tmp/altron_input.wav"
     if os.path.exists(audio_file):
         try:
@@ -198,11 +244,9 @@ def record_audio(mic_index):
         except Exception:
             pass
 
-    print("🎤 Слушаю... (говорите, запись остановится по паузе)")
+    print("🎤 Слушаю... (говорите)")
     sys.stdout.flush()
 
-    # Using ffmpeg with silencedetect filter:
-    # noise level -30dB, duration 0.8s silence to stop, max duration 10s
     cmd = [
         "ffmpeg",
         "-f", "avfoundation",
@@ -217,11 +261,6 @@ def record_audio(mic_index):
 
     start_time = time.time()
     try:
-        # Run ffmpeg and capture stderr to parse silence detection if needed
-        # Or just let it run up to 10s. Since ffmpeg with silencedetect doesn't auto-stop
-        # unless we pipe or use timeout, let's run with a timeout or let user press Enter again to stop,
-        # OR use a subprocess Popen and kill when silence is detected in stderr.
-
         process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -229,18 +268,14 @@ def record_audio(mic_index):
             text=True
         )
 
-        # Monitor stderr for silence_start
-        audio_stopped = False
         while process.poll() is None:
-            # check timeout (max 10s) or min 1s
             elapsed = time.time() - start_time
             if elapsed >= 10:
                 process.terminate()
                 break
-            # non-blocking read of stderr line
             line = process.stderr.readline()
-            if "silence_start" in line and elapsed > 1.2:
-                # Silence detected after at least 1.2 seconds of speech
+            # Stop on silence only if at least 2 seconds have passed
+            if "silence_start" in line and elapsed >= 2.0:
                 process.terminate()
                 break
             time.sleep(0.05)
@@ -249,7 +284,6 @@ def record_audio(mic_index):
     except Exception as e:
         print(f"❌ Ошибка записи: {e}", file=sys.stderr)
 
-    # Check file size and duration
     file_size = 0
     if os.path.exists(audio_file):
         file_size = os.path.getsize(audio_file)
@@ -257,7 +291,7 @@ def record_audio(mic_index):
     duration = time.time() - start_time
     print(f"📊 Записано: размер файла {file_size} байт, длительность ~{duration:.1f} сек")
 
-    if file_size < 1000:
+    if file_size < 1000 or duration < 2.0:
         return None
     return audio_file
 
@@ -266,17 +300,14 @@ def record_audio(mic_index):
 
 def main():
     print("=" * 60)
-    print("🤖 Альтрон запущен (версия 2.0)")
+    print("🤖 Альтрон запущен (версия 3.0)")
     print("=" * 60)
 
-    # Test connection
     test_connection()
 
-    # Find builtin microphone index
     mic_index = find_builtin_microphone_index()
     print(f"🎙️ Используем микрофон avfoundation index: {mic_index}")
 
-    # Load Whisper model once at startup
     print(f"📥 Загрузка локальной модели Whisper ({MODEL_SIZE})...")
     sys.stdout.flush()
     try:
@@ -297,23 +328,23 @@ def main():
             select.select([sys.stdin], [], [], 3600)
             sys.stdin.readline()
 
-            # Record audio
             audio_path = record_audio(mic_index)
             if not audio_path:
-                print("🤔 Звук не записан или слишком короткий, повторите...")
+                print("🤔 Запись слишком короткая или тишина, повторите...")
                 continue
 
-            # Transcribe
             print("🔄 Распознавание речи...")
             segments, _ = whisper_model.transcribe(
                 audio_path,
                 language=LANGUAGE,
-                without_timestamps=True
+                without_timestamps=True,
+                vad_filter=True,
+                initial_prompt=WHISPER_INITIAL_PROMPT
             )
             text = " ".join([seg.text for seg in segments]).strip()
 
-            if not text:
-                print("🤔 Речь не распознана, слушаю снова...")
+            if not text or is_repetition(text):
+                print("🤔 Обнаружен повтор или тишина, пропускаю...")
                 continue
 
             print(f"📝 Вы сказали: '{text}'")
@@ -345,7 +376,7 @@ def main():
                     speak_text("Что именно открыть, сэр?")
                 continue
 
-            # 4. LLM request
+            # 4. LLM request with conversation history & timeouts
             print("💭 Альтрон думает...")
             answer = call_anthropic_api(text)
 
